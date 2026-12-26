@@ -9,10 +9,19 @@
 <section class="card"><h2>Chunk map</h2><div class="row"><button onclick="selectAll()">Pilih semua yang ditemukan (maks. 50k)</button><button onclick="clearSelection()">Hapus pilihan</button><button onclick="exportSelection()">Ekspor daftar chunk</button></div><canvas id="map" width="1000" height="380"></canvas><div id="detail" class="muted">Pilih sebuah kotak pada peta untuk melihat detail chunk.</div></section>
 <section class="card"><h2>Decoder log</h2><pre id="log">Ready. Pilih folder world yang dapat diakses Android.</pre></section>
 </main>
-<script type="module">
-import { readMcworld } from "https://esm.sh/mcbe-leveldb-reader";
+<script>
+window.addEventListener('error', function(e) {
+ const el = document.getElementById('log');
+ if (el) el.textContent += '\\nJS ERROR: ' + (e.message || e.type);
+});
+
+window.addEventListener('unhandledrejection', function(e) {
+ const el = document.getElementById('log');
+ if (el) el.textContent += '\\nPROMISE ERROR: ' + String(e.reason);
+});
+
 let worlds=[],selected=null,chunks=[],selectedChunks=new Set(),dbRef=null;
-const $=id=>document.getElementById(id), log=s=>$('log').textContent+=`\\n${s}`;
+const $=id=>document.getElementById(id), log=s=>$('log').textContent+=`\n${s}`;
 window.chooseFolder=()=>WorldBridge.requestFolderAccess();
 window.onFolderPermissionGranted=()=>refreshWorlds();
 window.refreshWorlds=()=>{
@@ -101,7 +110,11 @@ window.decodeWorld=async()=>{
   const response=JSON.parse(WorldBridge.exportWorldMcworld(selected.uri));if(response.error)throw Error(response.error);
   const binary=atob(response.base64),parts=new Uint8Array(binary.length);for(let i=0;i<binary.length;i++)parts[i]=binary.charCodeAt(i);
   const blob=new Blob([parts],{type:'application/octet-stream'});log('Arsip sementara dibuat: '+(blob.size/1048576).toFixed(1)+' MB');
-  const db=await readMcworld(blob);dbRef=db;
+  const decoderModule = await import(
+   "https://esm.sh/mcbe-leveldb-reader"
+  );
+  const db = await decoderModule.readMcworld(blob);
+  dbRef = db;
   if(!(db.keys instanceof Map))throw Error('LevelDB berhasil dibuka, tetapi Map record tidak ditemukan pada API library.');
   const byChunk=new Map();let recordCount=0,subCount=0;
   for(const [key,record] of db.keys){
