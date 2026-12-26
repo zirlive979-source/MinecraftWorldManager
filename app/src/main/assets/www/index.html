@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Minecraft World Manager</title>
+<style>
+:root{color-scheme:dark;--bg:#0b111a;--panel:#141f2c;--line:#2b3d52;--muted:#9cafc4;--txt:#edf5ff;--green:#65dda5;--blue:#7dbbfa}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--txt);font:15px system-ui}header{padding:22px;border-bottom:1px solid var(--line);background:#101a27}h1{margin:0;font-size:25px}p{color:var(--muted);line-height:1.5}.wrap{max-width:1050px;margin:auto;padding:16px;display:grid;gap:14px}.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px}button{background:#23415a;color:white;border:1px solid #3d607b;border-radius:9px;padding:10px 14px;font-weight:650}button.main{background:#176344;border-color:#2d9a70}button:disabled{opacity:.45}.world{padding:12px;border:1px solid var(--line);border-radius:10px;margin:8px 0;display:flex;justify-content:space-between;gap:10px;align-items:center}.muted{color:var(--muted);font-size:13px}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.stat{background:#0b1521;border:1px solid var(--line);border-radius:10px;padding:10px}.stat b{display:block;font-size:21px;color:var(--green)}#map{width:100%;height:380px;background:#080e14;border:1px solid var(--line);border-radius:10px;display:block}pre{white-space:pre-wrap;word-break:break-word;background:#080e14;padding:10px;border-radius:9px;color:#b9d1e5;max-height:180px;overflow:auto}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+</style></head><body><header><h1>Minecraft World Manager</h1><p>Android companion · Bedrock LevelDB · Chunk & subchunk decoder</p></header><main class="wrap">
+<section class="card"><h2>World Library</h2><div class="row"><button class="main" onclick="chooseFolder()">Beri izin folder Minecraft</button><button onclick="refreshWorlds()">Refresh world</button></div><p class="muted">Pilih folder minecraftWorlds melalui pemilih folder Android. Aplikasi hanya membaca folder yang kamu izinkan. Android 11+ dapat membatasi akses ke Android/data.</p><div id="worlds">Izin folder belum diberikan.</div></section>
+<section class="card"><h2>World decoder</h2><div id="info" class="muted">Pilih world untuk mulai membaca LevelDB.</div><button id="decode" class="main" disabled onclick="decodeWorld()">Decode world terpilih</button><div class="stats" style="margin-top:12px"><div class="stat"><b id="chunkCount">0</b><span class="muted">Chunk unik</span></div><div class="stat"><b id="subCount">0</b><span class="muted">Subchunk didekode</span></div><div class="stat"><b id="selCount">0</b><span class="muted">Chunk dipilih</span></div></div><p class="muted">Batas pemilihan 50.000 chunk. Decoder mengenali key LevelDB dan membaca struktur subchunk v8/v9 beserta palette NBT. Data world tidak diubah.</p></section>
+<section class="card"><h2>Chunk map</h2><div class="row"><button onclick="selectAll()">Pilih semua yang ditemukan (maks. 50k)</button><button onclick="clearSelection()">Hapus pilihan</button><button onclick="exportSelection()">Ekspor daftar chunk</button></div><canvas id="map" width="1000" height="380"></canvas><div id="detail" class="muted">Pilih sebuah kotak pada peta untuk melihat detail chunk.</div></section>
+<section class="card"><h2>Decoder log</h2><pre id="log">Ready. Pilih folder world yang dapat diakses Android.</pre></section>
+</main>
+<script type="module">
+import { readMcworld } from "https://esm.sh/mcbe-leveldb-reader";
+let worlds=[],selected=null,chunks=[],selectedChunks=new Set(),dbRef=null;
+const $=id=>document.getElementById(id), log=s=>$('log').textContent+=`\\n${s}`;
+window.chooseFolder=()=>WorldBridge.requestFolderAccess();
+window.onFolderPermissionGranted=()=>refreshWorlds();
+window.refreshWorlds=()=>{
+ if(!WorldBridge.hasFolderAccess()){$('worlds').textContent='Berikan izin folder terlebih dahulu.';return}
+ try{
+  worlds=JSON.parse(WorldBridge.listWorlds());$('worlds').innerHTML='';
+  if(!worlds.length){$('worlds').textContent='Tidak menemukan folder world. Pilih folder induk minecraftWorlds, bukan folder Android/data yang diblokir.';return}
+  worlds.forEach(w=>{const d=document.createElement('div');d.className='world';const n=document.createElement('b');n.textContent=w.name;const b=document.createElement('button');b.textContent='Pilih world';b.onclick=()=>{selected=w;$('decode').disabled=false;$('info').textContent='World terpilih: '+w.name};d.append(n,b);$('worlds').append(d)});
+ }catch(e){$('worlds').textContent='Kesalahan: '+e.message}
+};
+function keyBytes(key){if(key instanceof Uint8Array)return key;const s=String(key);return Uint8Array.from(s,c=>c.charCodeAt(0)&255)}
+function parseChunkKey(key){
+ const b=keyBytes(key);if(b.length!==9&&b.length!==10&&b.length!==13&&b.length!==14)return null;
+ const v=new DataView(b.buffer,b.byteOffset,b.byteLength),x=v.getInt32(0,true),z=v.getInt32(4,true);
+ let dimension=0,tagAt=8,y=null;
+ if(b.length>=13){dimension=v.getInt32(8,true);tagAt=12}
+ if(dimension<0||dimension>2)return null;
+ const tag=b[tagAt];if(tag===undefined)return null;
+ if(tag===0x2f&&b.length>tagAt+1)y=(b[tagAt+1]<<24)>>24;
+ const known=new Set([0x2b,0x2c,0x2d,0x2e,0x2f,0x30,0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x38]);
+ if(!known.has(tag))return null;
+ return {x,z,dimension,tag,y,key:b};
+}
+class LEReader{
+ constructor(bytes){this.b=bytes;this.p=0}
+ need(n){if(n<0||this.p+n>this.b.length)throw Error('Data subchunk terpotong')}
+ u8(){this.need(1);return this.b[this.p++]}
+ i8(){let v=this.u8();return v>127?v-256:v}
+ u16(){this.need(2);let v=this.b[this.p]|this.b[this.p+1]<<8;this.p+=2;return v}
+ i32(){this.need(4);let v=new DataView(this.b.buffer,this.b.byteOffset+this.p,4).getInt32(0,true);this.p+=4;return v}
+ u32(){this.need(4);let v=new DataView(this.b.buffer,this.b.byteOffset+this.p,4).getUint32(0,true);this.p+=4;return v}
+ f32(){this.need(4);let v=new DataView(this.b.buffer,this.b.byteOffset+this.p,4).getFloat32(0,true);this.p+=4;return v}
+ f64(){this.need(8);let v=new DataView(this.b.buffer,this.b.byteOffset+this.p,8).getFloat64(0,true);this.p+=8;return v}
+ str(){const n=this.u16();this.need(n);const s=new TextDecoder().decode(this.b.slice(this.p,this.p+n));this.p+=n;return s}
+ varint(){let n=0,shift=0,v;do{v=this.u8();n|=(v&127)<<shift;shift+=7;if(shift>28)throw Error('VarInt terlalu panjang')}while(v&128);return n>>>0}
+ zigzag(){const n=this.varint();return (n>>>1)^-(n&1)}
+}
+function readNbt(r,depth=0){
+ if(depth>32)throw Error('NBT terlalu dalam');
+ const type=r.u8();if(type===0)return null;const name=r.str();return {name,value:nbtPayload(r,type,depth+1),type};
+}
+function nbtPayload(r,t,d){
+ switch(t){
+ case 1:return r.i8();case 2:{const v=r.u16();return v>32767?v-65536:v}
+ case 3:return r.i32();case 4:{r.need(8);const v=new DataView(r.b.buffer,r.b.byteOffset+r.p,8).getBigInt64(0,true);r.p+=8;return v.toString()}
+ case 5:return r.f32();case 6:return r.f64();
+ case 7:{const n=r.i32();if(n<0||n>1000000)throw Error('NBT byte array invalid');r.need(n);const a=r.b.slice(r.p,r.p+n);r.p+=n;return a}
+ case 8:return r.str();
+ case 9:{const subtype=r.u8(),n=r.i32();if(n<0||n>100000)throw Error('NBT list invalid');const a=[];for(let i=0;i<n;i++)a.push(nbtPayload(r,subtype,d+1));return a}
+ case 10:{const o={};for(let i=0;i<512;i++){const child=readNbt(r,d+1);if(!child) return o;o[child.name]=child.value}throw Error('NBT compound tidak ditutup')}
+ case 11:{const n=r.i32();if(n<0||n>1000000)throw Error('NBT int array invalid');const a=[];for(let i=0;i<n;i++)a.push(r.i32());return a}
+ case 12:{const n=r.i32();if(n<0||n>1000000)throw Error('NBT long array invalid');const a=[];for(let i=0;i<n;i++){r.need(8);a.push(new DataView(r.b.buffer,r.b.byteOffset+r.p,8).getBigInt64(0,true).toString());r.p+=8}return a}
+ default:throw Error('NBT tag tidak dikenal: '+t)
+ }
+}
+function readPalette(r){const root=readNbt(r);return root?.value??root}
+function decodeSubchunk(bytes){
+ const r=new LEReader(bytes),version=r.u8();
+ if(version!==8&&version!==9)throw Error('Versi subchunk bukan v8/v9: '+version);
+ const layerCount=r.u8();const yIndex=version===9?r.i8():null;const layers=[];
+ for(let l=0;l<layerCount;l++){
+  const h=r.u8(),bits=h>>>1,paletteType=h&1;
+  if(bits===0){let count=paletteType===0?r.u32():r.zigzag();if(count<0||count>4096)throw Error('Palette count invalid');const palette=[];for(let i=0;i<count;i++)palette.push(readPalette(r));layers.push({bits,paletteType,palette,indices:null});continue}
+  if(![1,2,3,4,5,6,8,16].includes(bits))throw Error('Bits per block unsupported: '+bits);
+  const perWord=Math.floor(32/bits),wordCount=Math.ceil(4096/perWord),indices=new Uint16Array(4096),mask=(1<<bits)-1;
+  for(let w=0;w<wordCount;w++){const word=r.u32();for(let j=0;j<perWord;j++){const idx=w*perWord+j;if(idx<4096)indices[idx]=(word>>>(j*bits))&mask}}
+  let count=paletteType===0?r.u32():r.zigzag();if(count<0||count>4096)throw Error('Palette count invalid');
+  const palette=[];for(let i=0;i<count;i++)palette.push(readPalette(r));
+  layers.push({bits,paletteType,palette,indices});
+ }
+ return {version,yIndex,layers,bytesRead:r.p};
+}
+function normalizeRecordValue(v){if(v instanceof Uint8Array)return v;if(v?.value instanceof Uint8Array)return v.value;if(v?.value?.data instanceof Uint8Array)return v.value.data;return null}
+function render(){
+ $('chunkCount').textContent=chunks.length.toLocaleString();$('subCount').textContent=chunks.reduce((n,c)=>n+c.subchunks.length,0).toLocaleString();$('selCount').textContent=selectedChunks.size.toLocaleString();
+ const canvas=$('map'),ctx=canvas.getContext('2d');ctx.clearRect(0,0,canvas.width,canvas.height);ctx.fillStyle='#080e14';ctx.fillRect(0,0,canvas.width,canvas.height);
+ if(!chunks.length){ctx.fillStyle='#9cafc4';ctx.font='16px system-ui';ctx.fillText('Belum ada chunk terdekode',20,35);return}
+ const minX=Math.min(...chunks.map(c=>c.x)),maxX=Math.max(...chunks.map(c=>c.x)),minZ=Math.min(...chunks.map(c=>c.z)),maxZ=Math.max(...chunks.map(c=>c.z)),sx=maxX-minX+1,sz=maxZ-minZ+1,cell=Math.max(2,Math.min(14,(canvas.width-40)/sx,(canvas.height-40)/sz)),ox=(canvas.width-sx*cell)/2,oy=(canvas.height-sz*cell)/2;
+ canvas.dataset.map=JSON.stringify({minX,minZ,cell,ox,oy});
+ chunks.forEach(c=>{const px=ox+(c.x-minX)*cell,pz=oy+(c.z-minZ)*cell;ctx.fillStyle=selectedChunks.has(c.id)?'#65dda5':c.subchunks.length?'#4b8ebc':'#344a60';ctx.fillRect(px,pz,Math.max(1,cell-1),Math.max(1,cell-1))});
+}
+$('map').onclick=e=>{const c=e.currentTarget,m=JSON.parse(c.dataset.map||'null');if(!m)return;const r=c.getBoundingClientRect(),x=(e.clientX-r.left)*c.width/r.width,z=(e.clientY-r.top)*c.height/r.height,cx=Math.floor((x-m.ox)/m.cell)+m.minX,cz=Math.floor((z-m.oy)/m.cell)+m.minZ,found=chunks.find(v=>v.x===cx&&v.z===cz);if(!found)return;if(selectedChunks.has(found.id))selectedChunks.delete(found.id);else if(selectedChunks.size<50000)selectedChunks.add(found.id);else log('Batas 50.000 chunk tercapai.');$('detail').textContent=`${['Overworld','Nether','The End'][found.dimension]} · X ${found.x}, Z ${found.z} · ${found.subchunks.length} subchunk records · ${found.records} total records`;render()};
+window.decodeWorld=async()=>{
+ if(!selected)return;$('decode').disabled=true;$('info').textContent='Membaca world dari folder yang kamu izinkan…';chunks=[];selectedChunks.clear();render();
+ try{
+  const response=JSON.parse(WorldBridge.exportWorldMcworld(selected.uri));if(response.error)throw Error(response.error);
+  const binary=atob(response.base64),parts=new Uint8Array(binary.length);for(let i=0;i<binary.length;i++)parts[i]=binary.charCodeAt(i);
+  const blob=new Blob([parts],{type:'application/octet-stream'});log('Arsip sementara dibuat: '+(blob.size/1048576).toFixed(1)+' MB');
+  const db=await readMcworld(blob);dbRef=db;
+  if(!(db.keys instanceof Map))throw Error('LevelDB berhasil dibuka, tetapi Map record tidak ditemukan pada API library.');
+  const byChunk=new Map();let recordCount=0,subCount=0;
+  for(const [key,record] of db.keys){
+   const c=parseChunkKey(key);if(!c)continue;
+   const id=`${c.dimension}:${c.x}:${c.z}`;let item=byChunk.get(id);
+   if(!item){item={id,x:c.x,z:c.z,dimension:c.dimension,records:0,subchunks:[]};byChunk.set(id,item)}
+   item.records++;recordCount++;
+   if(c.tag===0x2f){
+    const raw=normalizeRecordValue(record);
+    if(raw){try{const parsed=decodeSubchunk(raw);item.subchunks.push({y:c.y??parsed.yIndex,version:parsed.version,layers:parsed.layers.map(x=>({paletteSize:x.palette.length,bits:x.bits}))});subCount++}catch(err){item.subchunks.push({y:c.y,error:err.message})}}
+   }
+
+  }
+  chunks=[...byChunk.values()].slice(0,50000).map((c,i)=>({...c,id:i}));
+  $('info').textContent=`Selesai membaca ${recordCount.toLocaleString()} record LevelDB. Chunk unik: ${chunks.length.toLocaleString()}. Subchunk berhasil diurai: ${subCount.toLocaleString()}.`;
+  log('LevelDB keys: '+db.keys.size.toLocaleString());log('Unique chunks: '+chunks.length);log('Subchunks decoded: '+subCount);render();
+ }catch(e){$('info').textContent='Decoder gagal: '+e.message;log('ERROR: '+(e.stack||e.message))}
+ finally{$('decode').disabled=false}
+};
+window.selectAll=()=>{for(const c of chunks){if(selectedChunks.size>=50000)break;selectedChunks.add(c.id)}render()};
+window.clearSelection=()=>{selectedChunks.clear();render()};
+window.exportSelection=()=>{const data=chunks.filter(c=>selectedChunks.has(c.id)).map(({x,z,dimension,records,subchunks})=>({x,z,dimension,records,subchunks}));const blob=new Blob([JSON.stringify({format:'bedrock-chunk-selection-v1',world:selected?.name,count:data.length,chunks:data},null,2)],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='bedrock-chunk-selection.json';a.click();URL.revokeObjectURL(a.href)};
+if(window.WorldBridge?.hasFolderAccess())refreshWorlds();
+</script></body></html>
